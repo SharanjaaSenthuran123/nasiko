@@ -1,0 +1,42 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Nasiko-aligned tokens: clean slate surfaces with blue accents */
+:root {
+  color-scheme: light;
+  --nasiko-bg: #f8fafc;
+  --nasiko-fg: #0f172a;
+  --nasiko-card: #ffffff;
+  --nasiko-muted: #f1f5f9;
+  --nasiko-border: #e2e8f0;
+  --nasiko-field: #ffffff;
+  --nasiko-header: rgba(255, 255, 255, 0.82);
+  --nasiko-table-header: rgba(248, 250, 252, 0.95);
+}
+
+.dark {
+  color-scheme: dark;
+  --nasiko-bg: #020617;
+  --nasiko-fg: #f8fafc;
+  --nasiko-card: #0f172a;
+  --nasiko-muted: #020617;
+  --nasiko-border: #1e293b;
+  --nasiko-field: #020617;
+  --nasiko-header: rgba(15, 23, 42, 0.72);
+  --nasiko-table-header: rgba(15, 23, 42, 0.92);
+}
+
+body {
+  margin: 0;
+  font-family:
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    Segoe UI,
+    Roboto,
+    Helvetica,
+    Arial,
+    "Apple Color Emoji",
+    "Segoe UI Emoji";
+}

@@ -3,20 +3,59 @@ JWT Authentication for App via Auth Service
 Validates JWT tokens by calling the auth service
 """
 
-import httpx
+import asyncio
 import logging
-from fastapi import HTTPException, status, Depends, Header
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from typing import Optional
 import os
+from typing import Any, Optional
+
+import httpx
+import jwt
+from fastapi import Depends, Header, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 logger = logging.getLogger(__name__)
 
 # Auth service configuration
 AUTH_SERVICE_URL = os.getenv("AUTH_SERVICE_URL", "http://nasiko-auth-service:8001")
+# Same secret as nasiko-auth-service JWT signing (local compose default). Enables HS256 fallback when /auth/validate is unreachable.
+JWT_SECRET = os.getenv("JWT_SECRET", "").strip()
 
 # Security scheme for Swagger docs
 security = HTTPBearer()
+
+
+def _validation_dict_from_local_jwt(token: str) -> Optional[dict[str, Any]]:
+    """Verify JWT locally when auth HTTP validation fails (Docker DNS / startup races)."""
+    if not JWT_SECRET:
+        return None
+    try:
+        header = jwt.get_unverified_header(token)
+        alg = header.get("alg", "HS256")
+        if alg not in ("HS256", "HS384", "HS512"):
+            logger.warning("Local JWT fallback skipped (algorithm %s)", alg)
+            return None
+        payload = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=[alg],
+            options={"verify_aud": False},
+        )
+    except jwt.PyJWTError as e:
+        logger.warning("Local JWT verification failed: %s", e)
+        return None
+
+    subject_id = payload.get("subject_id") or payload.get("sub") or payload.get("user_id")
+    if subject_id is None:
+        logger.warning("Local JWT payload missing subject identifier")
+        return None
+
+    return {
+        "valid": True,
+        "subject_id": str(subject_id),
+        "subject_type": payload.get("subject_type", "user"),
+        "is_super_user": bool(payload.get("is_super_user", False)),
+        "permissions": payload.get("permissions") or [],
+    }
 
 
 class AuthUser:
@@ -29,45 +68,65 @@ class AuthUser:
 
 async def validate_token_with_auth_service(token: str) -> dict:
     """Validate token by calling auth service /auth/validate endpoint"""
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(
-                f"{AUTH_SERVICE_URL}/auth/validate",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
-            )
+    backoff_seconds = [0.0, 0.25, 0.5, 1.0]
+    last_net_error: httpx.RequestError | None = None
 
-            if response.status_code == 200:
-                validation_data = response.json()
-                if validation_data.get("valid"):
-                    return validation_data
-
+    for attempt, pause in enumerate(backoff_seconds):
+        if pause > 0:
+            await asyncio.sleep(pause)
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.post(
+                    f"{AUTH_SERVICE_URL}/auth/validate",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                    },
+                )
+        except httpx.RequestError as e:
+            last_net_error = e
             logger.warning(
-                f"Token validation failed: {response.status_code} - {response.text}"
+                "Auth service unreachable (attempt %s/%s): %s",
+                attempt + 1,
+                len(backoff_seconds),
+                e,
             )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or expired token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+            continue
 
-    except httpx.RequestError as e:
-        logger.error(f"Failed to connect to auth service: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Authentication service unavailable",
+        if response.status_code == 200:
+            try:
+                validation_data = response.json()
+            except ValueError as e:
+                logger.error("Invalid JSON from auth validate: %s", e)
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token validation failed",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            if validation_data.get("valid"):
+                return validation_data
+
+        logger.warning(
+            f"Token validation failed: {response.status_code} - {response.text}"
         )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Token validation error: {e}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token validation failed",
+            detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    logger.error("Failed to connect to auth service after retries: %s", last_net_error)
+    local = _validation_dict_from_local_jwt(token)
+    if local:
+        logger.warning(
+            "Validated JWT locally (auth HTTP unreachable); set JWT_SECRET must match nasiko-auth-service"
+        )
+        return local
+
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Authentication service unavailable",
+    )
 
 
 async def get_current_user(
